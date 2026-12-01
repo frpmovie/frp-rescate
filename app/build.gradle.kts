@@ -5,6 +5,8 @@ plugins {
 
 val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
 val ksPass = System.getenv("KS_PASS")?.takeIf { it.isNotEmpty() } ?: "frprescate"
+val ksAlias = System.getenv("KS_ALIAS")?.takeIf { it.isNotEmpty() } ?: "frp"
+val keyPass = System.getenv("KEY_PASS")?.takeIf { it.isNotEmpty() } ?: ksPass
 
 android {
     namespace = "com.frp.rescate"
@@ -22,8 +24,8 @@ android {
         create("frp") {
             storeFile = file("release.jks")
             storePassword = ksPass
-            keyAlias = "frp"
-            keyPassword = ksPass
+            keyAlias = ksAlias
+            keyPassword = keyPass
         }
     }
 

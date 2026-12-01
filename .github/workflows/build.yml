@@ -25,17 +25,21 @@ jobs:
 
       - name: Preparar firma
         env:
-          KS_B64: ${{ secrets.KEYSTORE_B64 }}
-          KS_PASS: ${{ secrets.KS_PASS }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
-            echo "$KS_B64" | base64 -d > app/release.jks
-            echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > app/release.jks
+            echo "KS_PASS=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KS_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASS=$KEY_PASSWORD" >> "$GITHUB_ENV"
           else
             keytool -genkeypair -keystore app/release.jks -alias frp -keyalg RSA -keysize 2048 \
               -validity 10000 -storepass frprescate -keypass frprescate -dname "CN=FRP Rescate temporal"
             echo "KS_PASS=frprescate" >> "$GITHUB_ENV"
-            echo "::warning::Faltan los secretos KEYSTORE_B64 y KS_PASS: este APK usa una firma temporal."
+            echo "::warning::Sin KEYSTORE_BASE64: se firma con llave temporal (cada versión pide desinstalar la anterior)."
           fi
 
       - name: Compilar
