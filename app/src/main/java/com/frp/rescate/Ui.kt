@@ -5,7 +5,18 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -103,26 +114,30 @@ fun openWhatsApp(ctx: Context, pkg: String) {
 fun RescateApp() {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var openChat by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var viewer by remember { mutableStateOf<ViewItem?>(null) }
     val ver by Store.version.collectAsState()
 
-    BackHandler(enabled = openChat != null) { openChat = null }
+    BackHandler(enabled = openChat != null && viewer == null) { openChat = null }
 
-    Box(Modifier.fillMaxSize().background(C.Bg)) {
-        val oc = openChat
-        if (oc != null) {
-            ChatScreen(oc.first, oc.second, ver) { openChat = null }
-        } else {
-            Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f)) {
-                    when (tab) {
-                        0 -> ChatsScreen(ver, onOpen = { openChat = it }, onBorrados = { tab = 1 })
-                        1 -> BorradosScreen(ver) { openChat = it }
-                        2 -> EstadosScreen()
-                        else -> LlamadasScreen(ver)
+    CompositionLocalProvider(LocalViewer provides { viewer = it }) {
+        Box(Modifier.fillMaxSize().background(C.Bg)) {
+            val oc = openChat
+            if (oc != null) {
+                ChatScreen(oc.first, oc.second, ver) { openChat = null }
+            } else {
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f)) {
+                        when (tab) {
+                            0 -> ChatsScreen(ver, onOpen = { openChat = it }, onBorrados = { tab = 1 })
+                            1 -> BorradosScreen(ver) { openChat = it }
+                            2 -> EstadosScreen(ver)
+                            else -> LlamadasScreen(ver)
+                        }
                     }
+                    BottomBar(tab) { tab = it }
                 }
-                BottomBar(tab) { tab = it }
             }
+            viewer?.let { v -> Viewer(v) { viewer = null } }
         }
     }
 }
@@ -213,30 +228,87 @@ fun Empty(title: String, sub: String) {
 }
 
 @Composable
-fun PermCard(ctx: Context) {
+fun rememberMediaPicker(onDone: () -> Unit): (String) -> Unit {
+    val ctx = LocalContext.current
+    var target by remember { mutableStateOf(WA) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                Prefs.setMedia(target, uri.toString())
+                if (!Uri.decode(uri.toString()).endsWith("/Media")) {
+                    Toast.makeText(ctx, "Ojo: debes elegir la carpeta llamada \"Media\"", Toast.LENGTH_LONG).show()
+                }
+                onDone()
+            } catch (e: Exception) {
+                Toast.makeText(ctx, "No se pudo guardar el permiso", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    return { pkg ->
+        target = pkg
+        try {
+            launcher.launch(mediaInitialUri(pkg))
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "No se pudo abrir el selector de carpetas", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
+@Composable
+fun PermRow(title: String, desc: String, ok: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = !ok) { onClick() }.padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            Modifier.size(24.dp).clip(CircleShape).background(if (ok) C.Ok else C.Line),
+            contentAlignment = Alignment.Center
+        ) { Text(if (ok) "✓" else "!", color = C.Bg, fontWeight = FontWeight.Black, fontSize = 13.sp) }
+        Column(Modifier.weight(1f)) {
+            Text(title, color = C.Txt, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text(desc, color = C.Mut, fontSize = 12.sp, lineHeight = 16.sp)
+        }
+        if (!ok) Text("Activar", color = C.Acc, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+    }
+}
+
+/** Lista de permisos; se esconde sola cuando todo está activo. */
+@Composable
+fun PermsCard(ver: Int) {
+    val ctx = LocalContext.current
+    var tick by remember { mutableIntStateOf(0) }
+    val notif = remember(ver, tick) { isListenerOn(ctx) }
+    val usage = remember(ver, tick) { hasUsageAccess(ctx) }
+    val waInstalled = remember { ctx.packageManager.getLaunchIntentForPackage(WA) != null }
+    val wbInstalled = remember { ctx.packageManager.getLaunchIntentForPackage(WB) != null }
+    val mWa = remember(ver, tick) { hasMediaAccess(ctx, WA) }
+    val mWb = remember(ver, tick) { hasMediaAccess(ctx, WB) }
+    val pick = rememberMediaPicker { tick++ }
+    val allOk = notif && usage && (mWa || !waInstalled) && (mWb || !wbInstalled)
+    if (allOk) return
+
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(C.Surf)
-            .border(1.dp, C.Acc, RoundedCornerShape(20.dp)).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .border(1.dp, if (notif) C.Line else C.Acc, RoundedCornerShape(20.dp)).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Default.Warning, null, tint = C.Acc, modifier = Modifier.size(20.dp))
-            Text("Falta un permiso", color = C.Txt, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Text("Activa los permisos", color = C.Txt, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Spacer(Modifier.height(4.dp))
+        PermRow("Acceso a notificaciones", "Obligatorio: atrapa mensajes y rechaza llamadas", notif) {
+            ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
-        Text(
-            "Activa \"FRP Rescate\" en Acceso a notificaciones para atrapar mensajes borrados y rechazar llamadas. " +
-                "Si Android dice \"ajuste restringido\": ve a Ajustes › Apps › FRP Rescate › ⋮ › Permitir ajustes restringidos.",
-            color = C.Mut, fontSize = 13.sp, lineHeight = 18.sp
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ActionButton("Dar acceso", filled = true) {
-                ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            }
-            ActionButton("Info de la app", filled = false) {
-                ctx.startActivity(
-                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName))
-                )
-            }
+        PermRow("Acceso a uso de apps", "Detecta cuando borran el único mensaje del chat", usage) {
+            ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        }
+        if (waInstalled) PermRow("Carpeta Media de WhatsApp", "Rescata audios y fotos borradas, y ve los estados", mWa) { pick(WA) }
+        if (wbInstalled) PermRow("Carpeta Media de Business", "Lo mismo para WhatsApp Business", mWb) { pick(WB) }
+        if (!notif) {
+            Text(
+                "Si Android dice \"ajuste restringido\": Ajustes › Apps › FRP Rescate › ⋮ › Permitir ajustes restringidos.",
+                color = C.Mut, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 6.dp)
+            )
         }
     }
 }
@@ -296,7 +368,7 @@ fun ChatsScreen(ver: Int, onOpen: (Pair<String, String>) -> Unit, onBorrados: ()
                 }
             }
         }
-        if (!listenerOn) item { PermCard(ctx) }
+        item { PermsCard(ver) }
         item {
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(C.Acc)
@@ -410,8 +482,9 @@ fun ChatScreen(pkg: String, chat: String, ver: Int, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var onlyDel by remember { mutableStateOf(false) }
     val all = remember(ver, pkg, chat) { Store.messages(pkg, chat) }
-    val msgs = if (onlyDel) all.filter { it.deleted } else all
-    val dels = all.count { it.deleted }
+    val medias = remember(ver, pkg, chat) { Store.mediaForChat(pkg, chat) }
+    val msgs = if (onlyDel) all.filter { it.del > 0 } else all
+    val dels = all.count { it.del > 0 }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -440,7 +513,7 @@ fun ChatScreen(pkg: String, chat: String, ver: Int, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (msgs.isEmpty()) item { Empty("Nada por aquí", if (onlyDel) "Nadie ha borrado mensajes en este chat." else "Aún no hay mensajes guardados.") }
-            items(msgs, key = { it.id }) { m -> Bubble(m, showSender = m.sender != chat) }
+            items(msgs, key = { it.id }) { m -> Bubble(m, showSender = m.sender != chat, media = medias[m.id]) }
         }
 
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF1C1F25)))
@@ -455,21 +528,54 @@ fun ChatScreen(pkg: String, chat: String, ver: Int, onBack: () -> Unit) {
 }
 
 @Composable
-fun Bubble(m: Msg, showSender: Boolean) {
+fun MediaView(media: Media, title: String) {
+    val ctx = LocalContext.current
+    val open = LocalViewer.current
+    val uri = remember(media.path) { Uri.fromFile(File(media.path)) }
+    val name = remember(media.path) { File(media.path).name }
+    if (media.kind == K_AUD) {
+        AudioBar(uri)
+        return
+    }
+    val bmp by produceState<ImageBitmap?>(null, media.path) {
+        value = withContext(Dispatchers.IO) { loadThumb(ctx, uri, media.kind == K_VID) }
+    }
+    Box(
+        Modifier.size(width = 220.dp, height = 160.dp).clip(RoundedCornerShape(12.dp)).background(C.Line)
+            .clickable { open(ViewItem(uri, media.kind, title, name)) },
+        contentAlignment = Alignment.Center
+    ) {
+        bmp?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+        if (media.kind == K_VID) {
+            Box(
+                Modifier.size(44.dp).clip(CircleShape).background(Color(0x8C0A0B0E)),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Default.PlayArrow, "Video", tint = C.Txt) }
+        }
+    }
+}
+
+@Composable
+fun Bubble(m: Msg, showSender: Boolean, media: Media?) {
+    val deleted = m.del > 0
     val shape = RoundedCornerShape(topStart = 4.dp, topEnd = 18.dp, bottomEnd = 18.dp, bottomStart = 18.dp)
     val base = Modifier.fillMaxWidth(0.84f).clip(shape)
-    val mod = if (m.deleted) base.background(Color(0x1AFF3D5A)).dashedBorder(C.Acc, 40f) else base.background(C.Surf)
-    Column(mod.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (m.deleted) {
+    val mod = if (deleted) base.background(Color(0x1AFF3D5A)).dashedBorder(C.Acc, 40f) else base.background(C.Surf)
+    Column(mod.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (deleted) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Delete, null, tint = C.Acc, modifier = Modifier.size(13.dp))
-                Text(" BORRADO · RESCATADO", color = C.Acc, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+                Text(
+                    if (m.del == 2) " PROBABLEMENTE BORRADO" else " BORRADO · RESCATADO",
+                    color = C.Acc, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp
+                )
             }
         }
         if (showSender) Text(m.sender, color = avatarColor(m.sender), fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        Text(m.body, color = C.Txt, fontSize = 15.sp, lineHeight = 21.sp)
+        if (media != null) MediaView(media, m.chat)
+        Text(m.body, color = if (media != null) C.Mut else C.Txt, fontSize = if (media != null) 13.sp else 15.sp, lineHeight = 21.sp)
         Text(
-            if (m.deleted) "Enviado ${fmtTime(m.ts)} · borrado ${fmtTime(m.deletedAt)}" else fmtTime(m.ts),
+            if (deleted) "Enviado ${fmtTime(m.ts)} · borrado ${fmtTime(m.deletedAt)}" else fmtTime(m.ts),
             color = C.Mut, fontSize = 11.sp, modifier = Modifier.align(Alignment.End)
         )
     }
@@ -477,19 +583,17 @@ fun Bubble(m: Msg, showSender: Boolean) {
 
 // ───────────────────────── Borrados ─────────────────────────
 
-fun kindOf(body: String): Int {
-    val l = body.lowercase()
-    return when {
-        body.startsWith("📷") || body.startsWith("🎥") || l.startsWith("foto") || l.startsWith("video") || l.startsWith("sticker") -> 1
-        body.startsWith("🎤") || body.startsWith("🎵") || l.contains("nota de voz") || l.startsWith("audio") -> 2
-        else -> 0
-    }
+fun bucketOf(kind: Int) = when (kind) {
+    K_AUD -> 2
+    K_IMG, K_VID -> 1
+    else -> 0
 }
 
 @Composable
 fun BorradosScreen(ver: Int, onOpen: (Pair<String, String>) -> Unit) {
     val list = remember(ver) { Store.deletedList() }
-    val counts = IntArray(3).also { arr -> list.forEach { arr[kindOf(it.body)]++ } }
+    val medias = remember(ver) { Store.mediaForDeleted() }
+    val counts = IntArray(3).also { arr -> list.forEach { arr[bucketOf(it.kind)]++ } }
 
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -535,9 +639,10 @@ fun BorradosScreen(ver: Int, onOpen: (Pair<String, String>) -> Unit) {
                         )
                         Text(fmtTime(m.deletedAt), color = C.Mut, fontSize = 11.sp)
                     }
+                    medias[m.id]?.let { MediaView(it, m.chat) }
                     Text(m.body, color = C.Txt, fontSize = 15.sp, lineHeight = 21.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     Text(
-                        listOf("Texto", "Foto/video", "Audio")[kindOf(m.body)] + " · " + appName(m.pkg),
+                        (if (m.del == 2) "Probable · " else "") + listOf("Texto", "Foto/video", "Audio")[bucketOf(m.kind)] + " · " + appName(m.pkg),
                         color = C.Acc, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clip(CircleShape).background(C.AccSoft).padding(horizontal = 8.dp, vertical = 3.dp)
                     )
@@ -616,7 +721,7 @@ fun LlamadasScreen(ver: Int) {
                 BigTitle("Bloqueo de llamadas")
             }
         }
-        if (!listenerOn) item { PermCard(ctx) }
+        if (!listenerOn) item { PermsCard(ver) }
         item {
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(if (on) C.Acc else C.Surf)

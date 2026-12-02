@@ -2,6 +2,10 @@ package com.frp.rescate
 
 import android.app.Notification
 import android.app.PendingIntent
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -9,6 +13,15 @@ import androidx.core.app.NotificationCompat
 import java.util.Calendar
 
 class RescateListener : NotificationListenerService() {
+
+    private data class Snap(val sender: String, val body: String, val ts: Long) {
+        val id get() = "$sender|$ts|$body"
+    }
+
+    /** Última foto de los mensajes que mostraba la notificación de cada chat. */
+    private val snaps = HashMap<String, List<Snap>>()
+    private val pendingRemovals = HashMap<String, Runnable>()
+    private val main = Handler(Looper.getMainLooper())
 
     private var lastCallKey = ""
     private var lastCallAt = 0L
@@ -36,42 +49,140 @@ class RescateListener : NotificationListenerService() {
 
     // ───────────────────────── Mensajes ─────────────────────────
 
+    private fun chatOf(sbn: StatusBarNotification): String? {
+        val n = sbn.notification
+        val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
+        val raw = style?.conversationTitle?.toString()
+            ?: n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: return null
+        val chat = cleanChat(raw)
+        return if (isSystemTitle(chat)) null else chat
+    }
+
     private fun handleMessages(sbn: StatusBarNotification) {
         val n = sbn.notification
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         val pkg = sbn.packageName
         val extras = n.extras
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        val chat = chatOf(sbn) ?: return
+        val key = "$pkg|$chat"
+
+        // Si había una eliminación pendiente para este chat, era solo una actualización
+        pendingRemovals.remove(key)?.let { main.removeCallbacks(it) }
+
         var changed = false
+        var hasMedia = false
+        val current = ArrayList<Snap>()
 
         val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
         if (style != null && style.messages.isNotEmpty()) {
-            val rawChat = style.conversationTitle?.toString() ?: title ?: return
-            val chat = cleanChat(rawChat)
-            if (isSystemTitle(chat)) return
             for (m in style.messages) {
-                val body = m.text?.toString() ?: continue
+                val body = m.text?.toString()?.trim() ?: continue
+                if (body.isEmpty() || isCallText(body)) continue
                 val sender = m.person?.name?.toString()?.takeIf { it.isNotBlank() } ?: chat
-                if (handleOne(pkg, chat, sender, body, m.timestamp)) changed = true
+                if (isDeletedText(body)) {
+                    // WhatsApp cambió el mensaje por "Se eliminó este mensaje"
+                    val original = Store.markDeleted(pkg, chat, sender, m.timestamp, null)
+                    if (original != null) {
+                        announce(chat, sender, original); changed = true
+                    }
+                    continue
+                }
+                current.add(Snap(sender, body, m.timestamp))
+                if (Store.insertMsg(pkg, chat, sender, body, m.timestamp)) {
+                    changed = true
+                    if (kindOf(body) != K_TEXT) hasMedia = true
+                }
             }
         } else {
-            val chat = cleanChat(title ?: return)
-            if (isSystemTitle(chat)) return
-            val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: return
-            if (handleOne(pkg, chat, chat, body, sbn.postTime)) changed = true
+            val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: return
+            if (body.isEmpty() || isCallText(body)) return
+            if (isDeletedText(body)) return
+            if (Store.insertMsg(pkg, chat, chat, body, sbn.postTime)) {
+                changed = true
+                if (kindOf(body) != K_TEXT) hasMedia = true
+            }
         }
+
+        // Comparar con lo que mostraba antes: lo que desapareció sin razón fue borrado
+        val prev = snaps[key]
+        if (prev != null && current.isNotEmpty()) {
+            val curIds = current.map { it.id }.toHashSet()
+            val prevIds = prev.map { it.id }.toHashSet()
+            val removed = prev.filter { it.id !in curIds }
+            val added = current.filter { it.id !in prevIds }
+            val oldest = current.minOf { it.ts }
+            for (r in removed) {
+                // Si llegaron mensajes nuevos, los que salen por arriba son solo por espacio
+                if (added.isEmpty() || r.ts >= oldest) {
+                    val original = Store.markDeleted(pkg, chat, r.sender, r.ts, r.body)
+                    if (original != null) {
+                        announce(chat, r.sender, original); changed = true
+                    }
+                }
+            }
+        }
+        if (current.isNotEmpty()) snaps[key] = current
+
+        if (hasMedia) Grabber.schedule(this)
         if (changed) Store.bump()
     }
 
-    private fun handleOne(pkg: String, chat: String, sender: String, body: String, ts: Long): Boolean {
-        if (body.isBlank()) return false
-        if (isDeletedText(body)) {
-            val original = Store.markDeleted(pkg, chat, sender, ts) ?: return false
-            val who = if (sender == chat) sender else "$sender en $chat"
-            Store.notify(this, "borrados", "$who borró un mensaje", original)
-            return true
+    override fun onNotificationRemoved(sbn: StatusBarNotification, rankingMap: RankingMap, reason: Int) {
+        val pkg = sbn.packageName
+        if (pkg != WA && pkg != WB) return
+        if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+        val chat = chatOf(sbn) ?: return
+        val key = "$pkg|$chat"
+        val prev = snaps[key] ?: return
+
+        // Esperamos un momento: a veces WhatsApp quita la notificación y la vuelve a poner
+        // (si la vuelve a poner, la comparación de arriba detecta lo borrado).
+        val removedAt = System.currentTimeMillis()
+        val canGuess = reason == REASON_APP_CANCEL && hasUsageAccess(this)
+        val task = Runnable {
+            pendingRemovals.remove(key)
+            snaps.remove(key)
+            // WhatsApp quitó solo la notificación de UN mensaje y NO abriste WhatsApp: lo borraron
+            if (canGuess && prev.size == 1 && !whatsappWasOpen(pkg, removedAt)) {
+                var any = false
+                for (s in prev) {
+                    val original = Store.markDeleted(pkg, chat, s.sender, s.ts, s.body, state = 2)
+                    if (original != null) {
+                        announce(chat, s.sender, original, probable = true); any = true
+                    }
+                }
+                if (any) Store.bump()
+            }
         }
-        return Store.insertMsg(pkg, chat, sender, body, ts)
+        pendingRemovals.remove(key)?.let { main.removeCallbacks(it) }
+        pendingRemovals[key] = task
+        main.postDelayed(task, 2_500)
+    }
+
+    /** ¿Abriste WhatsApp justo cuando desapareció la notificación? Entonces la leíste, no la borraron. */
+    private fun whatsappWasOpen(pkg: String, at: Long): Boolean {
+        return try {
+            val usm = getSystemService(UsageStatsManager::class.java)
+            val events = usm.queryEvents(at - 20_000, System.currentTimeMillis())
+            val e = UsageEvents.Event()
+            var open = false
+            while (events.hasNextEvent()) {
+                events.getNextEvent(e)
+                if (e.packageName != pkg) continue
+                when (e.eventType) {
+                    UsageEvents.Event.ACTIVITY_RESUMED -> open = true
+                    UsageEvents.Event.ACTIVITY_PAUSED -> if (e.timeStamp < at - 3_000) open = false
+                }
+            }
+            open
+        } catch (e: Exception) {
+            true // ante la duda, no marcar como borrado
+        }
+    }
+
+    private fun announce(chat: String, sender: String, original: String, probable: Boolean = false) {
+        val who = if (sender == chat) sender else "$sender en $chat"
+        Store.notify(this, "borrados", if (probable) "$who borró un mensaje (probable)" else "$who borró un mensaje", original)
     }
 
     private fun cleanChat(s: String): String =
@@ -81,6 +192,13 @@ class RescateListener : NotificationListenerService() {
         val l = s.lowercase()
         return l == "whatsapp" || l == "whatsapp business" || l.isBlank() ||
             l.contains("copia de seguridad") || l.contains("backup") || l.contains("buscando mensajes")
+    }
+
+    private fun isCallText(s: String): Boolean {
+        val l = s.lowercase()
+        return Regex("""^(\d+\s+)?(video)?llamadas?( de voz| de video)? perdidas?$""").matches(l) ||
+            l.contains("missed voice call") || l.contains("missed video call") || l.contains("missed call") ||
+            l.startsWith("llamada entrante") || l.startsWith("videollamada entrante") || l.startsWith("llamada en curso")
     }
 
     private fun isDeletedText(s: String): Boolean {
@@ -104,7 +222,6 @@ class RescateListener : NotificationListenerService() {
         val n = sbn.notification
         val actions = n.actions ?: return
         // Solo llamadas ENTRANTES: deben tener botón de contestar y de rechazar.
-        // (Así nunca cuelga una llamada que tú estés haciendo.)
         val hasAnswer = actions.any { answerRx.containsMatchIn(it.title?.toString() ?: "") }
         val decline = actions.firstOrNull { declineRx.containsMatchIn(it.title?.toString() ?: "") }
         if (!hasAnswer || decline == null) return

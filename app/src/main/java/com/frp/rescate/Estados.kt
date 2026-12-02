@@ -1,18 +1,9 @@
 package com.frp.rescate
 
-import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.Environment
 import android.provider.DocumentsContract
-import android.provider.MediaStore
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,7 +32,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -52,114 +42,42 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class SFile(val uri: Uri, val name: String, val video: Boolean, val modified: Long)
 
-private fun statusesDocId(pkg: String) =
-    if (pkg == WB) "primary:Android/media/com.whatsapp.w4b/WhatsApp Business/Media/.Statuses"
-    else "primary:Android/media/com.whatsapp/WhatsApp/Media/.Statuses"
-
-private fun hasTreeAccess(ctx: Context, uri: String?): Boolean {
-    if (uri == null) return false
-    return ctx.contentResolver.persistedUriPermissions.any { it.uri.toString() == uri && it.isReadPermission }
-}
-
-private fun listStatuses(ctx: Context, tree: String): List<SFile> {
-    val root = DocumentFile.fromTreeUri(ctx, Uri.parse(tree)) ?: return emptyList()
-    return root.listFiles().mapNotNull { f ->
-        val name = f.name ?: return@mapNotNull null
-        val l = name.lowercase()
+private fun listStatuses(ctx: Context, pkg: String): List<SFile> {
+    val tree = Uri.parse(Prefs.media(pkg) ?: return emptyList())
+    val rootId = DocumentsContract.getTreeDocumentId(tree)
+    val statusDir = listChildren(ctx, tree, rootId).firstOrNull { it.isDir && it.name == ".Statuses" } ?: return emptyList()
+    return listChildren(ctx, tree, statusDir.docId).mapNotNull { f ->
+        val l = f.name.lowercase()
         val video = l.endsWith(".mp4") || l.endsWith(".3gp") || l.endsWith(".mkv")
         val image = l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".webp")
-        if (!f.isFile || (!video && !image)) null else SFile(f.uri, name, video, f.lastModified())
+        if (f.isDir || (!video && !image)) null else SFile(docUri(tree, f.docId), f.name, video, f.modified)
     }.sortedByDescending { it.modified }
 }
 
-private fun loadThumb(ctx: Context, f: SFile): ImageBitmap? = try {
-    if (f.video) {
-        val r = MediaMetadataRetriever()
-        try {
-            r.setDataSource(ctx, f.uri)
-            r.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 640)?.asImageBitmap()
-        } finally {
-            r.release()
-        }
-    } else {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        ctx.contentResolver.openInputStream(f.uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-        var sample = 1
-        while (opts.outWidth / (sample * 2) >= 360 && opts.outHeight / (sample * 2) >= 360) sample *= 2
-        val o2 = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.RGB_565 }
-        ctx.contentResolver.openInputStream(f.uri)?.use { BitmapFactory.decodeStream(it, null, o2) }?.asImageBitmap()
-    }
-} catch (e: Exception) {
-    null
-}
-
-private fun saveToGallery(ctx: Context, f: SFile): Boolean = try {
-    val l = f.name.lowercase()
-    val mime = when {
-        f.video -> "video/mp4"
-        l.endsWith(".png") -> "image/png"
-        l.endsWith(".webp") -> "image/webp"
-        else -> "image/jpeg"
-    }
-    val cv = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, "FRP_" + f.name)
-        put(MediaStore.MediaColumns.MIME_TYPE, mime)
-        put(
-            MediaStore.MediaColumns.RELATIVE_PATH,
-            (if (f.video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/FRP Rescate"
-        )
-    }
-    val col = if (f.video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-    val out = ctx.contentResolver.insert(col, cv)
-    if (out == null) false else {
-        ctx.contentResolver.openOutputStream(out)?.use { o ->
-            ctx.contentResolver.openInputStream(f.uri)?.use { it.copyTo(o) }
-        }
-        true
-    }
-} catch (e: Exception) {
-    false
-}
-
 @Composable
-fun EstadosScreen() {
+fun EstadosScreen(ver: Int) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var which by rememberSaveable { mutableIntStateOf(0) }
     val pkg = if (which == 0) WA else WB
     var tick by remember { mutableIntStateOf(0) }
-    var tree by remember(pkg, tick) { mutableStateOf(Prefs.tree(pkg)) }
-    val access = remember(tree, tick) { hasTreeAccess(ctx, tree) }
+    val access = remember(pkg, tick, ver) { hasMediaAccess(ctx, pkg) }
+    val pick = rememberMediaPicker { tick++ }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            try {
-                ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                Prefs.setTree(pkg, uri.toString())
-                tree = uri.toString()
-                tick++
-            } catch (e: Exception) {
-                Toast.makeText(ctx, "No se pudo guardar el permiso", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    val files by produceState<List<SFile>?>(null, tree, access, tick) {
-        val t = tree
-        value = if (access && t != null) withContext(Dispatchers.IO) { listStatuses(ctx, t) } else emptyList()
+    val files by produceState<List<SFile>?>(null, pkg, access, tick) {
+        value = null
+        value = if (access) withContext(Dispatchers.IO) { listStatuses(ctx, pkg) } else emptyList()
     }
 
     LazyVerticalGrid(
@@ -172,14 +90,16 @@ fun EstadosScreen() {
         item(span = { GridItemSpan(2) }) {
             Row(verticalAlignment = Alignment.Bottom) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Kicker("Guárdalos antes de 24 h")
+                    Kicker("Míralos y guárdalos")
                     BigTitle("Estados")
                 }
                 if (access && !files.isNullOrEmpty()) {
                     ActionButton("↓ Todos", filled = true) {
                         val list = files ?: emptyList()
                         scope.launch {
-                            val ok = withContext(Dispatchers.IO) { list.count { saveToGallery(ctx, it) } }
+                            val ok = withContext(Dispatchers.IO) {
+                                list.count { saveToGallery(ctx, it.uri, it.name, if (it.video) K_VID else K_IMG) }
+                            }
                             Toast.makeText(ctx, "$ok estados guardados en tu galería", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -199,6 +119,7 @@ fun EstadosScreen() {
             }
         }
 
+        val list = files
         if (!access) {
             item(span = { GridItemSpan(2) }) {
                 Column(
@@ -206,45 +127,39 @@ fun EstadosScreen() {
                         .border(1.dp, C.Line, RoundedCornerShape(20.dp)).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Dale acceso a los estados de ${appName(pkg)}", color = C.Txt, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text("Dale acceso a la carpeta Media de ${appName(pkg)}", color = C.Txt, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     Text(
-                        "Se abrirá la carpeta .Statuses. Solo toca \"Usar esta carpeta\" y luego \"Permitir\". " +
-                            "Primero mira los estados en WhatsApp para que aparezcan aquí.",
+                        "Se abrirá la carpeta \"Media\". Toca \"Usar esta carpeta\" y luego \"Permitir\". " +
+                            "Con ese mismo permiso la app también rescata los audios y fotos que borren.",
                         color = C.Mut, fontSize = 13.sp, lineHeight = 18.sp
                     )
-                    ActionButton("Dar acceso a la carpeta", filled = true, modifier = Modifier.fillMaxWidth()) {
-                        val initial = DocumentsContract.buildDocumentUri(
-                            "com.android.externalstorage.documents", statusesDocId(pkg)
-                        )
-                        try {
-                            picker.launch(initial)
-                        } catch (e: Exception) {
-                            Toast.makeText(ctx, "No se pudo abrir el selector de carpetas", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    ActionButton("Dar acceso a la carpeta", filled = true, modifier = Modifier.fillMaxWidth()) { pick(pkg) }
                 }
             }
-        } else if (files == null) {
+        } else if (list == null) {
             item(span = { GridItemSpan(2) }) { Empty("Cargando estados…", "") }
-        } else if (files!!.isEmpty()) {
+        } else if (list.isEmpty()) {
             item(span = { GridItemSpan(2) }) {
-                Empty("No hay estados", "Abre WhatsApp, mira los estados que quieras guardar y vuelve aquí.")
+                Empty("No hay estados", "Abre WhatsApp, mira los estados que quieras y vuelve aquí. Toca ↻ para actualizar.")
             }
         } else {
-            items(files!!, key = { it.uri.toString() }) { f -> StatusTile(f) }
+            items(list, key = { it.uri.toString() }) { f -> StatusTile(f, appName(pkg)) }
         }
     }
 }
 
 @Composable
-fun StatusTile(f: SFile) {
+fun StatusTile(f: SFile, app: String) {
     val ctx = LocalContext.current
+    val open = LocalViewer.current
     val scope = rememberCoroutineScope()
+    val kind = if (f.video) K_VID else K_IMG
     val bmp by produceState<ImageBitmap?>(null, f.uri) {
-        value = withContext(Dispatchers.IO) { loadThumb(ctx, f) }
+        value = withContext(Dispatchers.IO) { loadThumb(ctx, f.uri, f.video) }
     }
     Box(
         Modifier.fillMaxWidth().height(230.dp).clip(RoundedCornerShape(18.dp)).background(C.Surf)
+            .clickable { open(ViewItem(f.uri, kind, "Estado · $app", f.name)) }
     ) {
         bmp?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
         if (f.video) {
@@ -265,7 +180,7 @@ fun StatusTile(f: SFile) {
             Box(
                 Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(C.Bg).clickable {
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) { saveToGallery(ctx, f) }
+                        val ok = withContext(Dispatchers.IO) { saveToGallery(ctx, f.uri, f.name, kind) }
                         Toast.makeText(ctx, if (ok) "Guardado en tu galería" else "No se pudo guardar", Toast.LENGTH_SHORT).show()
                     }
                 },
