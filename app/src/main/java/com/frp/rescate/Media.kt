@@ -133,8 +133,65 @@ object Grabber {
         }
     }
 
+    private var lastTick = 0L
+
+    /** Revisión liviana (estados) como máximo cada 3 minutos. */
+    fun tick(ctx: Context) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastTick < 180_000) return
+        lastTick = now
+        val app = ctx.applicationContext
+        handler.post { scanStatuses(app) }
+    }
+
+    /** Revisión inmediata de estados (al abrir la app). */
+    fun statusesNow(ctx: Context, done: () -> Unit = {}) {
+        val app = ctx.applicationContext
+        lastTick = android.os.SystemClock.uptimeMillis()
+        handler.post { scanStatuses(app); done() }
+    }
+
+    private fun scanStatuses(ctx: Context) {
+        try {
+            var gone = 0
+            for (pkg in listOf(WA, WB)) {
+                if (!hasMediaAccess(ctx, pkg)) continue
+                val tree = Uri.parse(Prefs.media(pkg) ?: continue)
+                val rootId = DocumentsContract.getTreeDocumentId(tree)
+                val dir = listChildren(ctx, tree, rootId).firstOrNull { it.isDir && it.name == ".Statuses" } ?: continue
+                val files = listChildren(ctx, tree, dir.docId).filter { f ->
+                    val l = f.name.lowercase()
+                    !f.isDir && (l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".webp") || l.endsWith(".mp4"))
+                }
+                val out = File(Store.filesDir, "estados/$pkg").apply { mkdirs() }
+                for (f in files) {
+                    if (Store.stKnown(pkg, f.name)) continue
+                    if (System.currentTimeMillis() - f.modified > 24L * 3600_000) continue
+                    val dest = File(out, f.name)
+                    try {
+                        ctx.contentResolver.openInputStream(docUri(tree, f.docId))?.use { inp ->
+                            dest.outputStream().use { inp.copyTo(it) }
+                        }
+                        if (dest.length() > 0) Store.stAdd(pkg, f.name, dest.absolutePath, f.name.lowercase().endsWith(".mp4"), f.modified)
+                    } catch (e: Exception) {
+                        dest.delete()
+                    }
+                }
+                // Si la carpeta salió vacía por un error de lectura, no marcar nada como borrado
+                if (files.isNotEmpty()) gone += Store.stSync(pkg, files.map { it.name }.toSet())
+            }
+            if (gone > 0) {
+                Store.notify(ctx, "borrados", "Borraron $gone ${if (gone == 1) "estado" else "estados"}", "Míralos en Estados › Borrados")
+            }
+            Store.bump()
+        } catch (e: Exception) {
+            Log.e("FRPRescate", "Error revisando estados", e)
+        }
+    }
+
     private fun scanAll(ctx: Context) {
         try {
+            scanStatuses(ctx)
             var found = false
             for (pkg in listOf(WA, WB)) if (hasMediaAccess(ctx, pkg)) found = scanPkg(ctx, pkg) || found
             Store.relinkOrphans()

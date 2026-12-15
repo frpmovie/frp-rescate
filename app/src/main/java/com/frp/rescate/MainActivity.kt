@@ -21,6 +21,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        Grabber.statusesNow(this)
         Store.bump()
     }
 }

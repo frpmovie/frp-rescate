@@ -28,10 +28,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,7 +73,9 @@ fun EstadosScreen(ver: Int) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var which by rememberSaveable { mutableIntStateOf(0) }
-    val pkg = if (which == 0) WA else WB
+    val pkg = if (which == 1) WB else WA
+    var confirmAll by remember { mutableStateOf(false) }
+    val deleted = remember(ver) { Store.stDeleted() }
     var tick by remember { mutableIntStateOf(0) }
     val access = remember(pkg, tick, ver) { hasMediaAccess(ctx, pkg) }
     val pick = rememberMediaPicker { tick++ }
@@ -93,22 +98,16 @@ fun EstadosScreen(ver: Int) {
                     Kicker("Míralos y guárdalos")
                     BigTitle("Estados")
                 }
-                if (access && !files.isNullOrEmpty()) {
-                    ActionButton("↓ Todos", filled = true) {
-                        val list = files ?: emptyList()
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) {
-                                list.count { saveToGallery(ctx, it.uri, it.name, if (it.video) K_VID else K_IMG) }
-                            }
-                            Toast.makeText(ctx, "$ok estados guardados en tu galería", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                if (which != 2 && access && !files.isNullOrEmpty()) {
+                    ActionButton("↓ Todos", filled = false) { confirmAll = true }
                 }
             }
         }
         item(span = { GridItemSpan(2) }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { Chips(listOf("WhatsApp", "Business"), which) { which = it } }
+                Box(Modifier.weight(1f)) {
+                    Chips(listOf("WhatsApp", "Business", "Borrados · ${deleted.size}"), which) { which = it }
+                }
                 if (access) {
                     Box(
                         Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(C.Surf)
@@ -120,7 +119,22 @@ fun EstadosScreen(ver: Int) {
         }
 
         val list = files
-        if (!access) {
+        if (which == 2) {
+            item(span = { GridItemSpan(2) }) {
+                Text(
+                    "La app guarda una copia de cada estado que ves. Si desaparece antes de 24 h, lo borró quien lo subió. " +
+                        "WhatsApp no dice de quién es cada estado, así que no se sabe quién lo borró.",
+                    color = C.Mut, fontSize = 12.sp, lineHeight = 17.sp
+                )
+            }
+            if (deleted.isEmpty()) {
+                item(span = { GridItemSpan(2) }) {
+                    Empty("Nadie ha borrado estados", "Mira estados en WhatsApp como siempre; si alguno se borra, aparece aquí.")
+                }
+            } else {
+                items(deleted, key = { "d" + it.id }) { d -> DeletedStatusTile(d) }
+            }
+        } else if (!access) {
             item(span = { GridItemSpan(2) }) {
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(C.Surf)
@@ -144,6 +158,62 @@ fun EstadosScreen(ver: Int) {
             }
         } else {
             items(list, key = { it.uri.toString() }) { f -> StatusTile(f, appName(pkg)) }
+        }
+    }
+
+    if (confirmAll) {
+        val list = files ?: emptyList()
+        AlertDialog(
+            onDismissRequest = { confirmAll = false },
+            containerColor = C.Surf,
+            title = { Text("¿Guardar ${list.size} estados?", color = C.Txt) },
+            text = { Text("Todos van a quedar en tu galería, en el álbum «FRP Rescate». Para guardar solo algunos, toca ↓ en cada uno.", color = C.Mut) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmAll = false
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            list.count { saveToGallery(ctx, it.uri, it.name, if (it.video) K_VID else K_IMG) }
+                        }
+                        Toast.makeText(ctx, "$ok estados guardados en tu galería", Toast.LENGTH_SHORT).show()
+                    }
+                }) { Text("Guardar todos", color = C.Acc) }
+            },
+            dismissButton = { TextButton(onClick = { confirmAll = false }) { Text("Cancelar", color = C.Mut) } }
+        )
+    }
+}
+
+@Composable
+fun DeletedStatusTile(d: StItem) {
+    val ctx = LocalContext.current
+    val open = LocalViewer.current
+    val uri = remember(d.path) { Uri.fromFile(java.io.File(d.path)) }
+    val kind = if (d.video) K_VID else K_IMG
+    val bmp by produceState<ImageBitmap?>(null, d.path) {
+        value = withContext(Dispatchers.IO) { loadThumb(ctx, uri, d.video) }
+    }
+    val mins = ((d.goneAt - d.modified) / 60_000).coerceAtLeast(1)
+    val lasted = if (mins < 60) "$mins min" else "${mins / 60} h ${mins % 60} min"
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(C.Card)
+            .border(1.5.dp, C.Acc, RoundedCornerShape(18.dp)).clickable {
+                open(ViewItem(uri, kind, "Estado borrado · ${appName(d.pkg)}", d.name))
+            }
+    ) {
+        Box(Modifier.fillMaxWidth().height(170.dp).background(C.Surf)) {
+            bmp?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+            if (d.video) {
+                Box(
+                    Modifier.align(Alignment.Center).size(42.dp).clip(CircleShape).background(Color(0x8C0A0B0E)),
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Default.PlayArrow, "Video", tint = C.Txt) }
+            }
+        }
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text((if (d.video) "VIDEO" else "FOTO") + " BORRADO", color = C.Acc, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            Text("Subido ${fmtTime(d.modified)}", color = C.Txt, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("Duró $lasted · ${if (d.pkg == WB) "Business" else "WhatsApp"}", color = C.Mut, fontSize = 11.sp)
         }
     }
 }

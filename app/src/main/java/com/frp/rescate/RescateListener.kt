@@ -71,10 +71,14 @@ class RescateListener : NotificationListenerService() {
 
         var changed = false
         var hasMedia = false
+        var newest: Snap? = null
+        var isGroup = false
         val current = ArrayList<Snap>()
 
         val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
         if (style != null && style.messages.isNotEmpty()) {
+            isGroup = style.isGroupConversation
+            val me = style.user.name?.toString()
             for (m in style.messages) {
                 val body = m.text?.toString()?.trim() ?: continue
                 if (body.isEmpty() || isCallText(body)) continue
@@ -91,6 +95,8 @@ class RescateListener : NotificationListenerService() {
                 if (Store.insertMsg(pkg, chat, sender, body, m.timestamp)) {
                     changed = true
                     if (kindOf(body) != K_TEXT) hasMedia = true
+                    val self = me != null && m.person?.name?.toString() == me
+                    if (!self) newest = Snap(sender, body, m.timestamp)
                 }
             }
         } else {
@@ -100,6 +106,7 @@ class RescateListener : NotificationListenerService() {
             if (Store.insertMsg(pkg, chat, chat, body, sbn.postTime)) {
                 changed = true
                 if (kindOf(body) != K_TEXT) hasMedia = true
+                newest = Snap(chat, body, sbn.postTime)
             }
         }
 
@@ -123,8 +130,9 @@ class RescateListener : NotificationListenerService() {
         }
         if (current.isNotEmpty()) snaps[key] = current
 
-        if (hasMedia) Grabber.schedule(this)
+        if (hasMedia) Grabber.schedule(this) else Grabber.tick(this)
         if (changed) Store.bump()
+        newest?.let { AutoReply.onIncoming(this, n, pkg, chat, it.sender, it.body, isGroup) }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification, rankingMap: RankingMap, reason: Int) {

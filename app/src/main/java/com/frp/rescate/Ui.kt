@@ -41,6 +41,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
@@ -131,7 +133,8 @@ fun RescateApp() {
                             0 -> ChatsScreen(ver, onOpen = { openChat = it }, onBorrados = { tab = 1 })
                             1 -> BorradosScreen(ver) { openChat = it }
                             2 -> EstadosScreen(ver)
-                            else -> LlamadasScreen(ver)
+                            3 -> StickersScreen()
+                            else -> TiendaScreen(ver)
                         }
                     }
                     BottomBar(tab) { tab = it }
@@ -148,7 +151,8 @@ fun BottomBar(tab: Int, onTab: (Int) -> Unit) {
         Triple("Chats", Icons.Default.Home, 0),
         Triple("Borrados", Icons.Default.Delete, 1),
         Triple("Estados", Icons.Default.PlayArrow, 2),
-        Triple("Llamadas", Icons.Default.Call, 3)
+        Triple("Stickers", Icons.Default.Face, 3),
+        Triple("Tienda", Icons.Default.ShoppingCart, 4)
     )
     Column {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF1C1F25)))
@@ -161,7 +165,7 @@ fun BottomBar(tab: Int, onTab: (Int) -> Unit) {
                 val col = if (sel) C.Acc else C.Mut
                 Column(
                     Modifier.clip(RoundedCornerShape(12.dp)).clickable { onTab(i) }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(icon, contentDescription = label, tint = col, modifier = Modifier.size(24.dp))
